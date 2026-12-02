@@ -1,0 +1,734 @@
+---
+title: "Persistence: Logistic Models + Random Forest and XGBoost Check"
+date: "2026-11-10"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+Part 1 is the existing logistic analysis, copied from `02 Prelim Analysis.qmd` with these changes:
+
+- Unused pieces are removed (network helper, AIO file, coefficient tables), the separation check
+  lists variable names only (no small cells), and the AME is not re-written to CSV.
+- It uses data file v2026-11-30, which takes Fish Camp from the Fish Camp roster for both cohorts.
+- Leadership role excludes FLO membership (see `load-data-frames`).
+- FLO and club crawl are dropped from m3. Each is recorded for one cohort only (FLO 2024-25,
+  club crawl 2025-26), so participants in the other cohort are wrongly coded as non-participants.
+
+Part 2 continues from the same objects (`df_persistence`, `m3_vars`, `m3`, `m3_ame`) and uses
+random forest and XGBoost to check the logistic model's assumptions.
+
+This is **explanatory, not predictive**. There is no train/test split and no prediction
+metrics. All results are **adjusted associations, not causal effects**. The logistic model
+remains the primary reported model.
+
+# Part 1: Logistic models (existing analysis)
+
+## Overview & Setup
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(car)               # vif()
+library(here)
+library(performance)       # pseudo-R2
+library(marginaleffects)   # avg_slopes()
+```
+
+```{r}
+#| label: load-data-frames
+# Data frame for persistence models
+df_persistence <- readRDS(here(
+  "Prelim/Prelim Models Data - Persistence v2026-11-30.rds"
+))
+
+# The "leader" pattern in the cleanup also matched "Freshman Leadership Organization", so every
+# FLO member was flagged as leadership. Remove FLO members from the flag. FLO members who also held
+# another leadership role are missed until the cleanup pattern excludes FLO.
+df_persistence <- df_persistence |>
+  mutate(leadership_role = factor(if_else(leadership_role == "1" & flo == "0", 1, 0), levels = c(0, 1)))
+```
+
+## Persistence Analyses
+
+```{r}
+#| label: m1-demographics
+# Model 1 is just demographic/entry characteristics to serve as a baseline
+m1 <- glm(
+  persistence_fct ~ Students_Primary_College +
+    Sex +
+    Ethnic_Origin_Recode +
+    First_Generation_Student +
+    ACT_SAT_Equivalent +
+    High_School_Percentile +
+    substantial_college_credit,
+  data = df_persistence,
+  family = binomial
+)
+```
+
+```{r}
+#| label: m2-add-academics
+m2 <- update(m1, . ~ . + TAMU_Passed_Hours + Cumulative_GPR_at_end_of_term)
+```
+
+```{r}
+#| label: m3-add-cocurriculars
+m3 <- update(
+    m2,
+    . ~ . +
+        is_dsa_student_employee +
+        reslife +
+        Corps +
+        fsl_flag +
+        fc_participant +
+        leadership_role +       # FLO and club crawl dropped: one cohort only
+        big_event_participant +
+        intramural_sports +
+        musa +
+        n_touchpoints_bin +
+        rec_swipes_bin
+)
+```
+
+## Diagnostics
+
+```{r}
+#| label: diagnose-separation-issues
+# Variables used across all three models
+m1_vars <- c(
+  "Students_Primary_College",
+  "Sex",
+  "Ethnic_Origin_Recode",
+  "First_Generation_Student",
+  "ACT_SAT_Equivalent",
+  "High_School_Percentile",
+  "substantial_college_credit"
+)
+
+m2_vars <- c(m1_vars, "TAMU_Passed_Hours", "Cumulative_GPR_at_end_of_term")
+
+m3_vars <- c(
+  m2_vars,
+  "is_dsa_student_employee",
+  "reslife",
+  "Corps",
+  "fsl_flag",
+  "fc_participant",
+  "leadership_role",
+  "big_event_participant",
+  "intramural_sports",
+  "musa",
+  "n_touchpoints_bin",
+  "rec_swipes_bin"
+)
+
+# For categorical/factor variables: cross-tab against outcome
+cat_vars <- df_persistence |>
+  select(all_of(m3_vars)) |>
+  select(where(is.factor)) |>
+  names()
+
+separation_check <- map(cat_vars, \(var) {
+  df_persistence |>
+    count(across(all_of(var)), persistence_fct) |>
+    group_by(across(all_of(var))) |>
+    mutate(
+      pct = n / sum(n),
+      total = sum(n)
+    ) |>
+    ungroup() |>
+    mutate(variable = var)
+}) |>
+  list_rbind() |>
+  filter(persistence_fct == "Persisted") |>
+  filter(pct == 0 | pct == 1 | total < 10)
+
+# Names only: the counts themselves would be small cells
+unique(separation_check$variable)
+```
+
+```{r}
+#| label: multicollinearity-checks
+v <- vif(m3)
+v <- as.data.frame(v)
+v$VIF_equivalent <- v[, "GVIF^(1/(2*Df))"]^2
+v[order(-v$VIF_equivalent), ]
+```
+
+## Model Fit and Effect Sizes
+
+```{r}
+#| label: persistence-anova
+anova(m1, m2, m3)
+```
+
+These pseudo-R2 values are not interchangeable—they can give noticeably different numbers for the same model:
+
+- **McFadden's**: 1 − (log-likelihood of full model / log-likelihood of null model). The most commonly reported for logistic regression. Its values run low by OLS-R² intuition—McFadden values of 0.2–0.4 are considered to indicate excellent fit, so don't be alarmed when it looks "small."
+- **Cox & Snell**: based on the likelihood ratio, but it has the awkward property that it can't reach 1.0 even for a perfect model.
+- **Nagelkerke (Cragg-Uhler)**: a rescaled Cox & Snell that can reach 1.0, which makes it more interpretable and a popular choice.
+- **Tjur's D**: the difference in mean predicted probabilities between the two outcome groups—intuitive and increasingly recommended for binary models.
+
+```{r}
+#| label: persistence-r2
+# These all come from the performance package
+persistence_models <- list(m1 = m1, m2 = m2, m3 = m3)
+
+persistence_r2_summary <- imap_dfr(persistence_models, function(mod, name) {
+  mf <- r2_mcfadden(mod)
+  tibble(
+    model = name,
+    mcfadden = as.numeric(mf["R2"]),
+    mcfadden_adjusted = as.numeric(mf["R2_adjusted"]),
+    coxsnell = as.numeric(r2_coxsnell(mod)),
+    nagelkerke = as.numeric(r2_nagelkerke(mod)),
+    tjur = as.numeric(r2_tjur(mod))
+  )
+})
+
+persistence_r2_summary
+```
+
+**Average Marginal Effect (AME)** This computes, for example, the Fish Camp effect in percentage points separately for every student in the data, using their actual covariate values, then averages those effects. This is the "on average, across our actual student body" number you're looking for—not "for a hypothetical engineering white male." It directly answers "are students X percentage points more likely to persist?"
+
+```{r}
+#| label: persistence-ame
+# This comes from the `marginaleffects` package
+m3_ame <- avg_slopes(m3)
+```
+
+# Part 2: Random forest and XGBoost check
+
+## Setup
+
+```{r}
+#| label: ml-setup
+library(ranger)
+library(xgboost)
+library(shapviz)
+library(hstats)
+library(patchwork)
+library(knitr)
+
+set.seed(2026)
+n_threads <- max(1, parallel::detectCores() - 1)
+
+# Bootstrap is slow; results are cached. Set run_boot <- TRUE to refit.
+run_boot  <- FALSE
+n_boot    <- 200
+boot_file <- here("Prelim/Prelim analysis Decision tree/ml_boot_cache v2026-11-30.rds")  # new data = new cache
+
+# One color per model, used in every chart
+model_cols <- c(Logistic = "#2a78d6", RF = "#eb6834", XGBoost = "#1baf7a")
+theme_set(theme_minimal(base_size = 11) + theme(panel.grid.minor = element_blank()))
+
+# --- Same sample as m3 ------------------------------------------------------
+# m3 must use every row (there are no NAs in the m3 variables); otherwise the
+# ML models below would be fit on a different sample than the logistic model.
+stopifnot(nobs(m3) == nrow(df_persistence))
+# "Persisted" must be the second level so glm models P(Persisted)
+stopifnot(identical(levels(df_persistence$persistence_fct), c("Did not persist", "Persisted")))
+
+acad_vars   <- c("TAMU_Passed_Hours", "Cumulative_GPR_at_end_of_term")
+cocurr_vars <- setdiff(m3_vars, m2_vars)
+demo_vars   <- m1_vars
+m3_vars_noacad <- setdiff(m3_vars, acad_vars)
+pred_sets <- list(full = m3_vars, no_acad = m3_vars_noacad)
+
+# Logistic m3 without GPR / hours (for the mediator check)
+m3_noacad <- update(m3, . ~ . - TAMU_Passed_Hours - Cumulative_GPR_at_end_of_term)
+
+# Predictor-only data frames (no outcome, no IDs)
+X_full   <- as.data.frame(df_persistence[m3_vars])
+X_noacad <- as.data.frame(df_persistence[m3_vars_noacad])
+
+# Increments for continuous predictors: +0.5 GPR, about +1 SD for the others
+increments <- c(
+  Cumulative_GPR_at_end_of_term = 0.5,
+  TAMU_Passed_Hours      = round(sd(X_full$TAMU_Passed_Hours)),
+  ACT_SAT_Equivalent     = round(sd(X_full$ACT_SAT_Equivalent)),
+  High_School_Percentile = round(sd(X_full$High_School_Percentile))
+)
+cont_vars <- names(increments)
+increments
+```
+
+## Model helpers
+
+The same fit, predict and AME functions are used for every model, every specification and every bootstrap rep.
+
+```{r}
+#| label: ml-helpers
+# --- Fitting ---------------------------------------------------------------
+fit_rf <- function(data, preds, seed = 2026, importance = "permutation", num.trees = 500) {
+  ranger(x = data[preds], y = data$persistence_fct,
+         probability = TRUE, num.trees = num.trees, importance = importance,
+         respect.unordered.factors = "order",   # sensible splits for multi-level factors
+         num.threads = n_threads, seed = seed)
+}
+
+# XGBoost needs a numeric matrix. Full one-hot encoding; the same function is used
+# for fitting and for counterfactual data, so columns always line up.
+encode <- function(X) {
+  model.matrix(~ . - 1, data = X,
+               contrasts.arg = lapply(Filter(is.factor, X), contrasts, contrasts = FALSE))
+}
+xgb_dmat <- function(data, preds) {
+  xgb.DMatrix(encode(as.data.frame(data[preds])),
+              label = as.integer(data$persistence_fct == "Persisted"))
+}
+
+# Shallow trees, small learning rate, row/column subsampling = modest regularization
+xgb_params <- list(objective = "binary:logistic", eval_metric = "logloss",
+                   eta = 0.05, max_depth = 3, min_child_weight = 5,
+                   subsample = 0.8, colsample_bytree = 0.8, lambda = 1,
+                   nthread = n_threads)
+
+# Internal 5-fold CV is used ONLY to pick the number of trees (early stopping)
+tune_nrounds <- function(data, preds) {
+  set.seed(2026)
+  cv <- xgb.cv(params = xgb_params, data = xgb_dmat(data, preds), nrounds = 2000,
+               nfold = 5, stratified = TRUE, early_stopping_rounds = 50, verbose = 0)
+  cv$early_stop$best_iteration
+}
+
+fit_xgb <- function(data, preds, nrounds, seed = 2026) {
+  set.seed(seed)
+  xgb.train(params = xgb_params, data = xgb_dmat(data, preds), nrounds = nrounds, verbose = 0)
+}
+
+# --- Predicted P(Persisted) ------------------------------------------------
+pred_logit <- function(m, X) predict(m, newdata = X, type = "response")
+pred_rf    <- function(m, X) predict(m, data = X, num.threads = n_threads)$predictions[, "Persisted"]
+pred_xgb   <- function(m, X) predict(m, encode(X))
+
+# --- Average marginal effects (counterfactual, same definition for all models) -
+# Who each contrast is averaged over. All Corps students live on campus, so
+# Corps vs. not is only defined on campus, and on vs. off campus only for non-Corps.
+ame_population <- function(X, v) {
+  switch(v,
+         Corps   = X$reslife == "On campus",
+         reslife = X$Corps == "Not Corps",
+         rep(TRUE, nrow(X)))
+}
+
+# Factors: set every student to each level (others unchanged), average the
+#          difference from the reference level.
+# Continuous: average change from adding the increment (capped at observed max).
+# `data` must contain only the model's predictors.
+compute_ames <- function(model, pred_fun, data, vars) {
+  map_dfr(vars, function(v) {
+    X <- data[ame_population(data, v), ]
+    if (is.factor(X[[v]])) {
+      lv <- levels(X[[v]])
+      p <- map(lv, function(l) {
+        X[[v]] <- factor(rep(l, nrow(X)), levels = lv)
+        pred_fun(model, X)
+      })
+      tibble(variable = v, contrast = paste(lv[-1], "vs", lv[1]),
+             ame = map_dbl(p[-1], \(pl) mean(pl - p[[1]])))
+    } else {
+      X1 <- X
+      X1[[v]] <- pmin(X[[v]] + increments[[v]], max(data[[v]]))
+      tibble(variable = v, contrast = paste0("+", increments[[v]]),
+             ame = mean(pred_fun(model, X1) - pred_fun(model, X)))
+    }
+  })
+}
+```
+
+## Fit RF and XGBoost (full sample)
+
+```{r}
+#| label: fit-ml-models
+# Random forests (with and without GPR/hours)
+rf_full   <- fit_rf(df_persistence, m3_vars)
+rf_noacad <- fit_rf(df_persistence, m3_vars_noacad)
+
+# XGBoost: CV picks nrounds separately for each predictor set
+nrounds <- c(full    = tune_nrounds(df_persistence, m3_vars),
+             no_acad = tune_nrounds(df_persistence, m3_vars_noacad))
+xgb_full   <- fit_xgb(df_persistence, m3_vars,        nrounds[["full"]])
+xgb_noacad <- fit_xgb(df_persistence, m3_vars_noacad, nrounds[["no_acad"]])
+nrounds
+
+# Lookup lists used by the plotting code
+models    <- list(Logistic = m3,         RF = rf_full, XGBoost = xgb_full)
+pred_funs <- list(Logistic = pred_logit, RF = pred_rf, XGBoost = pred_xgb)
+```
+
+**RF stability check.** If the out-of-bag Brier score barely changes with a different seed and twice as many trees, 500 trees is enough. This is a stability check, not a performance result.
+
+```{r}
+#| label: rf-stability
+rf_check <- fit_rf(df_persistence, m3_vars, seed = 7, importance = "none", num.trees = 1000)
+tibble(forest = c("500 trees, seed 2026", "1000 trees, seed 7"),
+       oob_brier = round(c(rf_full$prediction.error, rf_check$prediction.error), 5))
+```
+
+## Variable importance
+
+There are three different measures, so compare **ranks**, not values:
+
+- **Logistic:** the largest |AME| for each variable (for continuous variables, per the increment above).
+- **RF:** permutation importance, the increase in out-of-bag Brier score when the variable is shuffled.
+- **XGBoost:** mean |SHAP|, the average absolute contribution to log-odds. Dummy columns are summed back to their original variable.
+
+```{r}
+#| label: ame-point
+ame_point <- bind_rows(
+  Logistic = compute_ames(m3,       pred_logit, X_full, m3_vars),
+  RF       = compute_ames(rf_full,  pred_rf,    X_full, m3_vars),
+  XGBoost  = compute_ames(xgb_full, pred_xgb,   X_full, m3_vars),
+  .id = "model"
+)
+
+# Sanity check: for unrestricted binary factors, our logistic AME must equal
+# m3_ame from Part 1 (marginaleffects::avg_slopes)
+bin_vars <- setdiff(m3_vars[map_int(X_full, nlevels) == 2], c("Corps", "reslife"))
+check <- m3_ame |>
+  as_tibble() |>
+  filter(term %in% bin_vars) |>
+  select(variable = term, me = estimate) |>
+  left_join(filter(ame_point, model == "Logistic"), by = "variable")
+stopifnot(max(abs(check$me - check$ame)) < 1e-6)
+```
+
+```{r}
+#| label: importance
+X_enc <- encode(X_full)
+dummy_groups <- split(colnames(X_enc), m3_vars[attr(X_enc, "assign")])
+sv <- shapviz(xgb_full, X_pred = X_enc, X = X_full,
+              collapse = Filter(\(g) length(g) > 1, dummy_groups))
+
+imp <- ame_point |>
+  filter(model == "Logistic") |>
+  group_by(variable) |>
+  summarise(logistic_abs_ame = max(abs(ame))) |>
+  mutate(rf_permutation = rf_full$variable.importance[variable],
+         xgb_mean_abs_shap = colMeans(abs(get_shap_values(sv)))[variable],
+         across(c(logistic_abs_ame, rf_permutation, xgb_mean_abs_shap),
+                \(x) rank(-x), .names = "rank_{.col}")) |>
+  arrange(rank_logistic_abs_ame)
+
+imp |>
+  select(variable, starts_with("rank_")) |>
+  kable(col.names = c("Variable", "Logistic |AME|", "RF permutation", "XGBoost |SHAP|"),
+        caption = "Importance rank (1 = most important)")
+
+# Rank agreement between methods
+cor(imp[c("logistic_abs_ame", "rf_permutation", "xgb_mean_abs_shap")], method = "spearman") |>
+  round(2) |>
+  kable(caption = "Spearman rank correlation of importance")
+```
+
+```{r}
+#| label: importance-plot
+#| fig-height: 6
+imp |>
+  select(variable, Logistic = rank_logistic_abs_ame, RF = rank_rf_permutation,
+         XGBoost = rank_xgb_mean_abs_shap) |>
+  pivot_longer(-variable, names_to = "model", values_to = "rank") |>
+  mutate(variable = fct_reorder(variable, -rank * (model == "Logistic"), .fun = sum)) |>
+  ggplot(aes(rank, variable, colour = model)) +
+  geom_point(size = 2.5) +
+  scale_x_continuous(breaks = c(1, 5, 10, 15, 20)) +
+  scale_colour_manual(values = model_cols) +
+  labs(x = "Importance rank (1 = most important)", y = NULL, colour = NULL,
+       title = "Do the three methods agree on what matters most?") +
+  theme(legend.position = "top")
+```
+
+## Average marginal effects: logistic vs. ML
+
+Each AME is the average change in predicted persistence probability, in percentage points, when a
+student's value is changed and everything else about them stays the same. It is defined the same
+way for all three models.
+
+- Corps is averaged over on-campus students and reslife over non-Corps students, because no Corps students live off campus.
+- Continuous increments are capped at the observed maximum.
+- 95% CIs come from 200 bootstrap refits of all three models and cover co-curriculars only.
+
+```{r}
+#| label: bootstrap
+# One rep: resample students, refit all models (with and without GPR/hours),
+# recompute co-curricular AMEs. Results are cached because 200 reps take ~3.6 hours.
+boot_one <- function(b) {
+  set.seed(2026 + b)
+  db <- df_persistence[sample(nrow(df_persistence), replace = TRUE), ]
+  logit_fits <- list(full = update(m3, data = db), no_acad = update(m3_noacad, data = db))
+  map_dfr(c(full = "full", no_acad = "no_acad"), function(s) {
+    p <- pred_sets[[s]]
+    X <- as.data.frame(db[p])
+    bind_rows(
+      Logistic = compute_ames(logit_fits[[s]], pred_logit, X, cocurr_vars),
+      RF       = compute_ames(fit_rf(db, p, seed = 2026 + b, importance = "none"), pred_rf, X, cocurr_vars),
+      XGBoost  = compute_ames(fit_xgb(db, p, nrounds[[s]], seed = 2026 + b), pred_xgb, X, cocurr_vars),
+      .id = "model")
+  }, .id = "spec") |>
+    mutate(rep = b)
+}
+
+if (run_boot || !file.exists(boot_file)) {
+  boot <- map(seq_len(n_boot), boot_one, .progress = TRUE) |> list_rbind()
+  saveRDS(boot, boot_file)
+} else {
+  boot <- readRDS(boot_file)
+}
+```
+
+```{r}
+#| label: ame-table
+pp <- function(x) sprintf("%.2f", 100 * x)   # proportion -> percentage points
+
+ame_table <- ame_point |>
+  left_join(boot |>
+              filter(spec == "full") |>
+              summarise(lo = quantile(ame, 0.025), hi = quantile(ame, 0.975),
+                        .by = c(model, variable, contrast)),
+            by = c("model", "variable", "contrast")) |>
+  mutate(cell = if_else(is.na(lo), pp(ame), paste0(pp(ame), " [", pp(lo), ", ", pp(hi), "]")),
+         variable = factor(variable, levels = c(cocurr_vars, acad_vars, demo_vars))) |>
+  select(variable, contrast, model, cell) |>
+  pivot_wider(names_from = model, values_from = cell) |>
+  arrange(variable)
+
+kable(ame_table, caption = "AMEs in percentage points [95% bootstrap CI]")
+```
+
+## Shape of continuous effects
+
+Partial dependence is the average predicted probability as one variable is moved across its
+range, with everyone's other values kept as they are. If the logistic curve follows the ML
+curves, its linear-in-log-odds form is adequate. Bends or plateaus in the ML curves suggest a
+spline.
+
+```{r}
+#| label: pdp
+#| fig-height: 6
+set.seed(2026)
+X_pd <- X_full[sample(nrow(X_full), 2000), ]   # same 2,000 students for every model
+
+pd <- expand_grid(variable = cont_vars, model = names(models)) |>
+  mutate(data = map2(variable, model, \(v, m)
+    partial_dep(models[[m]], v = v, X = X_pd, pred_fun = pred_funs[[m]], n_max = 2000)$data |>
+      rename(x = all_of(v)))) |>
+  unnest(data)
+
+ggplot(pd, aes(x, y, colour = model)) +
+  geom_line(linewidth = 0.8) +
+  facet_wrap(~ variable, scales = "free") +
+  scale_colour_manual(values = model_cols) +
+  labs(x = NULL, y = "Average predicted P(persist)", colour = NULL) +
+  theme(legend.position = "top")
+```
+
+Centered ICE curves (XGBoost, 200 students): parallel lines mean the variable has a similar
+effect for everyone; fanning lines point to interactions.
+
+```{r}
+#| label: ice
+#| fig-height: 6
+set.seed(2026)
+map(cont_vars, \(v)
+  plot(ice(xgb_full, v = v, X = X_pd, pred_fun = pred_xgb, n_max = 200), center = TRUE, alpha = 0.15) +
+    labs(title = v, y = "Change in P(persist)")) |>
+  wrap_plots(ncol = 2)
+```
+
+SHAP dependence (XGBoost): each point is one student's contribution to predicted log-odds. Color
+is the variable that best explains the vertical spread, which hints at an interaction.
+
+```{r}
+#| label: shap-dependence
+#| fig-height: 8
+sv_dependence(sv, v = c(cont_vars, "fc_participant"), alpha = 0.2)
+```
+
+## Interactions (Friedman's H, XGBoost)
+
+H is computed on the log-odds scale, where the logistic m3 is additive by construction (H = 0).
+
+- **Normalized H:** the share of a pair's joint effect that comes from interaction.
+- **Unnormalized H:** the absolute size of the interaction. Co-curricular effects are small, so read both.
+
+```{r}
+#| label: hstats
+h_mods <- c("First_Generation_Student", "Ethnic_Origin_Recode",
+            "Students_Primary_College", "Cumulative_GPR_at_end_of_term")
+h_vars <- c(cocurr_vars, h_mods)
+
+set.seed(2026)
+H_xgb <- hstats(xgb_full, X = X_full[sample(nrow(X_full), 500), ], v = h_vars,
+                pred_fun = \(m, X) predict(m, encode(X), outputmargin = TRUE),
+                pairwise_m = length(h_vars), verbose = FALSE)
+
+# Co-curricular x moderator pairs, strongest first
+h_norm   <- h2_pairwise(H_xgb, squared = FALSE, zero = TRUE)$M
+h_unnorm <- h2_pairwise(H_xgb, normalize = FALSE, squared = FALSE, zero = TRUE)$M
+h_table <- tibble(pair = rownames(h_norm),
+                  H_normalized = h_norm[, 1],
+                  H_unnormalized = h_unnorm[rownames(h_norm), 1]) |>
+  separate_wider_delim(pair, ":", names = c("a", "b"), cols_remove = FALSE) |>
+  filter((a %in% cocurr_vars & b %in% h_mods) | (b %in% cocurr_vars & a %in% h_mods)) |>
+  select(pair, H_normalized, H_unnormalized) |>
+  arrange(desc(H_unnormalized))
+
+kable(head(h_table, 10), digits = 3, caption = "Top 10 co-curricular x moderator interactions")
+```
+
+The strongest pairs involve GPR. To see the direction, the AMEs are recomputed within GPR bands.
+If the logistic and XGBoost columns agree, the logistic model's S-curve already captures the
+pattern and no extra interaction term is needed.
+
+```{r}
+#| label: gpr-bands
+gpr_band <- cut(X_full$Cumulative_GPR_at_end_of_term, c(-Inf, 2.5, 3.5, Inf),
+                labels = c("GPR < 2.5", "2.5 to 3.5", "GPR >= 3.5"), right = FALSE)
+band_vars <- c("big_event_participant", "n_touchpoints_bin", "fc_participant")
+
+map_dfr(levels(gpr_band), \(b) {
+  Xb <- X_full[gpr_band == b, ]
+  bind_rows(Logistic = compute_ames(m3,       pred_logit, Xb, band_vars),
+            XGBoost  = compute_ames(xgb_full, pred_xgb,   Xb, band_vars),
+            .id = "model") |>
+    mutate(gpr_band = b, n = nrow(Xb))
+}) |>
+  filter(contrast %in% c("1 vs 0", "7+ vs No touchpoints")) |>
+  mutate(ame_pp = round(100 * ame, 2)) |>
+  select(variable, contrast, gpr_band, n, model, ame_pp) |>
+  pivot_wider(names_from = model, values_from = ame_pp) |>
+  kable(caption = "AMEs (pp) within GPR bands")
+```
+
+## Mediator check: removing GPR and passed hours
+
+If co-curricular involvement relates to persistence partly through GPR and credit completion,
+controlling for them hides that part. A larger AME without GPR/hours means they absorb part of
+the association.
+
+```{r}
+#| label: mediator
+ame_noacad <- bind_rows(
+  Logistic = compute_ames(m3_noacad,  pred_logit, X_noacad, cocurr_vars),
+  RF       = compute_ames(rf_noacad,  pred_rf,    X_noacad, cocurr_vars),
+  XGBoost  = compute_ames(xgb_noacad, pred_xgb,   X_noacad, cocurr_vars),
+  .id = "model"
+)
+
+# Change = without - with, CI from the paired bootstrap reps
+change_ci <- boot |>
+  pivot_wider(names_from = spec, values_from = ame) |>
+  summarise(lo = quantile(no_acad - full, 0.025), hi = quantile(no_acad - full, 0.975),
+            .by = c(model, variable, contrast))
+
+med_table <- ame_point |>
+  filter(variable %in% cocurr_vars) |>
+  inner_join(ame_noacad, by = c("model", "variable", "contrast"), suffix = c("_with", "_without")) |>
+  left_join(change_ci, by = c("model", "variable", "contrast")) |>
+  mutate(cell = paste0(pp(ame_with), " -> ", pp(ame_without),
+                       " (", pp(ame_without - ame_with), " [", pp(lo), ", ", pp(hi), "])")) |>
+  select(variable, contrast, model, cell) |>
+  pivot_wider(names_from = model, values_from = cell)
+
+kable(med_table, caption = "Co-curricular AMEs (pp): with GPR/hours -> without (change [95% CI])")
+```
+
+## Timing check: students still enrolled in spring
+
+`latest_gpr_semyear` is the term of each student's most recent GPR. GPR and hours in the models are
+end-of-fall values for everyone, so they are not affected. For a small group the latest GPR term is
+fall, and nearly all of them did not persist: they left after one term. They had no chance to take
+part in spring activities such as Big Event, and less time to build up touchpoints (counted over the
+full year; rec swipes and FSL are fall-only, so they are not affected).
+Refitting on students whose latest GPR term is spring removes that timing effect. If an AME holds up
+here, it is not just an artifact of "still enrolled in spring".
+
+```{r}
+#| label: timing-check
+# Keep students whose latest GPR term is spring (still enrolled in spring)
+df_spring <- df_persistence |> filter(startsWith(as.character(latest_gpr_semyear), "Spring"))
+X_spring  <- as.data.frame(df_spring[m3_vars])
+
+m3_spring  <- update(m3, data = df_spring)
+xgb_spring <- fit_xgb(df_spring, m3_vars, tune_nrounds(df_spring, m3_vars))
+
+bind_rows(Logistic = compute_ames(m3_spring,  pred_logit, X_spring, cocurr_vars),
+          XGBoost  = compute_ames(xgb_spring, pred_xgb,   X_spring, cocurr_vars),
+          .id = "model") |>
+  inner_join(ame_point, by = c("model", "variable", "contrast"), suffix = c("_spring", "_all")) |>
+  mutate(cell = paste0(pp(ame_all), " -> ", pp(ame_spring))) |>
+  select(variable, contrast, model, cell) |>
+  pivot_wider(names_from = model, values_from = cell) |>
+  kable(caption = "Co-curricular AMEs (pp): all students -> spring-enrolled only")
+
+# 95% CIs for the main logistic spring-only AMEs (delta method, marginaleffects)
+avg_slopes(m3_spring, variables = c("big_event_participant", "n_touchpoints_bin",
+                                    "fc_participant", "fsl_flag"))
+```
+
+The spring-only sample has fewer non-persisters (higher persistence than the full sample), so every AME
+is expected to shrink somewhat. A much larger drop means part of the original association
+came from timing.
+
+## Refining the logistic model: GPR spline
+
+The ML curves rise steeply in GPR up to about 3.0 and are flat above it. A linear spline with a
+knot at 3.0 gives the logistic model separate GPR slopes below and above 3.0.
+
+```{r}
+#| label: gpr-spline
+m3_spline <- update(m3, . ~ . - Cumulative_GPR_at_end_of_term +
+                      splines::bs(Cumulative_GPR_at_end_of_term, degree = 1, knots = 3))
+
+# Does the spline fit better? (likelihood-ratio test; lower AIC is better)
+anova(m3, m3_spline, test = "LRT")
+AIC(m3, m3_spline)
+
+# Do the co-curricular AMEs change?
+bind_rows(m3 = compute_ames(m3, pred_logit, X_full, cocurr_vars),
+          `m3 + spline` = compute_ames(m3_spline, pred_logit, X_full, cocurr_vars),
+          .id = "model") |>
+  mutate(ame_pp = round(100 * ame, 2)) |>
+  select(-ame) |>
+  pivot_wider(names_from = model, values_from = ame_pp) |>
+  kable(caption = "Logistic co-curricular AMEs (pp): linear GPR vs. GPR spline")
+```
+
+```{r}
+#| label: gpr-spline-plot
+#| fig-height: 4
+# GPR curve: linear vs. spline logistic vs. XGBoost (same 2,000 students as the PD plot)
+gpr <- "Cumulative_GPR_at_end_of_term"
+partial_dep(m3_spline, v = gpr, X = X_pd, pred_fun = pred_logit, n_max = 2000)$data |>
+  rename(x = all_of(gpr)) |>
+  mutate(model = "Logistic + spline") |>
+  bind_rows(filter(pd, variable == gpr, model != "RF")) |>
+  ggplot(aes(x, y, colour = model)) +
+  geom_line(linewidth = 0.8) +
+  scale_colour_manual(values = c(model_cols, `Logistic + spline` = "#8e44ad")) +
+  labs(x = "Cumulative GPR", y = "Average predicted P(persist)", colour = NULL) +
+  theme(legend.position = "top")
+```
+
+# Summary
+
+*Results are omitted from the public version of this repository; the data are confidential.*
+*When rendered on the original data, this section summarizes, for each co-curricular variable:*
+
+- Where random forest and XGBoost agree or disagree with the logistic AMEs (point estimates and
+  95% bootstrap CIs, in percentage points).
+- Nonlinearity in the continuous predictors (partial dependence) and whether a GPR spline improves
+  fit (likelihood-ratio test, AIC).
+- The size of co-curricular x moderator interactions (Friedman's H) and AMEs within GPR bands.
+- How much the AMEs change when GPR and hours are removed (mediator check).
+- How much the AMEs change among students still enrolled in spring (timing check).
+- Which associations are consistent enough to report.
+
+All results are adjusted associations, not causal effects. Students choose their involvement.
+

@@ -1,0 +1,152 @@
+---
+title: "What-If Persistence Scoring"
+date: "2026-11-23"
+format:
+  html:
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+Scores made-up student profiles from `score_input.csv` with the saved persistence model
+(`persistence_risk_model.rds`, the logistic model without demographics from
+`predictive_model.qmd`) and writes the results to `score_output.csv`.
+
+**How to use:**
+
+1. Edit `score_input.csv` in Excel, one row per profile (see `score_allowed_values.csv`). Save it as
+   CSV and close it.
+2. Run all chunks (in Positron: *Run All*) or render this document.
+3. Results appear at the bottom and in `score_output.csv`.
+
+Made-up profiles only: do not enter UINs or real student records here. Real cohorts are scored
+with `score_cohort()` in `predictive_model.qmd`.
+
+The model was built on first-year undergraduates, so each result means "a first-year student with
+these values".
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(here)
+library(splines)   # the model's GPR spline needs bs()
+library(knitr)
+
+fldr       <- here("Prelim/Prelim analysis Decision tree")
+input_file <- file.path(fldr, "score_input.csv")      # an .xlsx file also works (first sheet)
+model      <- readRDS(file.path(fldr, "persistence_risk_model.rds"))
+lv         <- model$xlevels                            # allowed category values, from the model
+
+# Risk tiers: cut-offs for the top 10% and top 30% of risk in the test cohort.
+# Public version: fill in from the `cutoffs` table in predictive_model.qmd.
+tier_cuts <- c(Medium = NA_real_, High = NA_real_)
+```
+
+## Read and check the input
+
+```{r}
+#| label: read-input
+raw <- if (grepl("\\.xlsx$", input_file)) readxl::read_excel(input_file) else
+  read_csv(input_file, show_col_types = FALSE, col_types = cols(.default = "c"))
+raw <- raw |> filter(if_any(everything(), \(x) !is.na(x) & trimws(x) != ""))   # drop blank rows
+
+if (any(tolower(names(raw)) %in% c("uin", "key_uin_ay"))) {
+  stop("Remove the UIN column: this file is for made-up profiles only.")
+}
+needed  <- c("student_label", "college", "act_sat", "hs_percentile", "college_credit", "fall_gpa",
+             "fall_passed_hours", "greek_life", "housing", "rec_use", "fish_camp")
+missing <- setdiff(needed, names(raw))
+if (length(missing)) stop("Missing columns: ", paste(missing, collapse = ", "))
+```
+
+## Translate the inputs into the model's variables
+
+Each helper stops with a clear message naming the column and the rows to fix.
+
+```{r}
+#| label: translate
+num <- function(x, col, lo, hi) {
+  x   <- suppressWarnings(as.numeric(x))
+  bad <- which(is.na(x) | x < lo | x > hi)
+  if (length(bad)) stop(col, ": enter a number from ", lo, " to ", hi, " (rows ", toString(bad), ")")
+  x
+}
+yes_no <- function(x, yes, no, col) {
+  x   <- tolower(trimws(as.character(x)))
+  out <- case_when(x %in% c("yes", "y", "1") ~ yes, x %in% c("no", "n", "0") ~ no)
+  if (anyNA(out)) stop(col, ": enter Yes or No (rows ", toString(which(is.na(out))), ")")
+  out
+}
+# Accepts the full college name or a unique part of it (e.g. "Mays")
+match_college <- function(x) {
+  map_chr(seq_along(x), \(i) {
+    typed <- toupper(trimws(x[i]))
+    hit <- if (typed %in% lv$Students_Primary_College) typed else
+      lv$Students_Primary_College[str_detect(lv$Students_Primary_College, fixed(typed))]
+    if (length(hit) != 1) stop("college row ", i, ": '", x[i], "' matches ", length(hit),
+                               " colleges; use a name from score_allowed_values.csv")
+    hit
+  })
+}
+rec_map     <- set_names(lv$rec_swipes_bin, c("none", "light", "medium", "heavy"))
+housing_map <- c(corps = "Corps (on campus)", `on campus` = "On campus, not Corps", `off campus` = "Off campus")
+
+X <- tibble(
+  Students_Primary_College      = factor(match_college(raw$college), levels = lv$Students_Primary_College),
+  ACT_SAT_Equivalent            = num(raw$act_sat, "act_sat", 400, 1600),
+  High_School_Percentile        = num(raw$hs_percentile, "hs_percentile", 0, 100),
+  substantial_college_credit    = factor(yes_no(raw$college_credit, "1", "0", "college_credit"),
+                                         levels = lv$substantial_college_credit),
+  Cumulative_GPR_at_end_of_term = num(raw$fall_gpa, "fall_gpa", 0, 4),
+  TAMU_Passed_Hours             = num(raw$fall_passed_hours, "fall_passed_hours", 0, 30),
+  fsl_flag = factor(yes_no(raw$greek_life, "Greek Life Students", "Non-Greek Life Students", "greek_life"),
+                    levels = lv$fsl_flag),
+  housing  = factor(unname(housing_map[tolower(trimws(raw$housing))]), levels = lv$housing),
+  rec_swipes_bin = factor(unname(rec_map[tolower(trimws(raw$rec_use))]), levels = lv$rec_swipes_bin),
+  fc_participant = factor(yes_no(raw$fish_camp, "1", "0", "fish_camp"), levels = lv$fc_participant)
+)
+if (anyNA(X$housing)) {
+  stop("housing: enter Corps, On campus or Off campus (rows ", toString(which(is.na(X$housing))), ")")
+}
+if (anyNA(X$rec_swipes_bin)) {
+  stop("rec_use: enter None, Light, Medium or Heavy (rows ", toString(which(is.na(X$rec_swipes_bin))), ")")
+}
+```
+
+## Score
+
+```{r}
+#| label: score
+risk <- predict(model, newdata = X, type = "response")   # P(not persisting)
+
+out <- raw |>
+  select(all_of(needed)) |>
+  mutate(chance_persist_pct   = round(100 * (1 - risk), 1),
+         risk_not_persist_pct = round(100 * risk, 1),
+         risk_tier = case_when(risk >= tier_cuts["High"]   ~ "High",
+                               risk >= tier_cuts["Medium"] ~ "Medium",
+                               .default = "Low"))
+
+write_csv(out, file.path(fldr, "score_output.csv"))
+```
+
+## Results
+
+**Tiers:**
+
+- **High:** top 10% of risk in the test cohort.
+- **Medium:** next 20%.
+- **Low:** bottom 70%.
+
+Even High-risk students usually persist, so read the tier as "worth reaching out to", not "will
+leave".
+
+```{r}
+#| label: results
+out |>
+  select(student_label, college, fall_gpa, fall_passed_hours, greek_life, housing, rec_use, fish_camp,
+         chance_persist_pct, risk_not_persist_pct, risk_tier) |>
+  kable(col.names = c("Profile", "College", "Fall GPA", "Fall hours", "Greek life", "Housing",
+                      "Rec use", "Fish Camp", "Chance of persisting (%)", "Risk (%)", "Tier"))
+```

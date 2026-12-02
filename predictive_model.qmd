@@ -1,0 +1,735 @@
+---
+title: "Persistence: End-of-Fall Early-Alert Model"
+date: "2026-11-23"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+**Goal:** in early January, estimate each first-year student's risk of not returning the next
+fall, so that support can be offered during the spring semester.
+
+Design decisions (from the explanatory analysis in `ml_explanatory.qmd`):
+
+- **Prediction point: end of fall.** Only information known by early January is used.
+- **Temporal validation:** train on the 2024-25 cohort and test on the 2025-26 cohort, which mimics
+  building on last year's students and applying the model to this year's.
+- **Models:** logistic regression with a GPR spline (primary candidate), with and without the
+  demographic predictors. It is compared with XGBoost (challenger) and an academics-only logistic
+  model (reference). XGBoost is adopted only if it is clearly better on the test cohort.
+- **Metrics for a rare outcome:** PR-AUC, the share of non-persisters found in the top 10% of risk,
+  calibration and Brier score. Accuracy is not used: predicting "everyone persists" is highly
+  accurate and useless.
+- **Privacy:** aggregates only. Any group or bin with fewer than 10 students in a cell is hidden.
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(here)
+library(splines)
+library(xgboost)
+library(knitr)
+
+set.seed(2026)
+n_threads <- max(1, parallel::detectCores() - 1)
+
+df <- readRDS(here("Prelim/Prelim Models Data - Persistence v2026-11-30.rds"))
+
+# Outcome: 1 = did not persist (the event the model should flag)
+df <- df |> mutate(left = as.integer(persistence_fct == "Did not persist"))
+
+# Housing: all Corps students live on campus, so Corps and reslife combine into one 3-level
+# variable (no impossible "Corps, off campus" combination). Reference: on campus, not Corps.
+stopifnot(!any(df$Corps == "Corps" & df$reslife == "Off campus"))
+df <- df |>
+  mutate(
+    housing = factor(
+      case_when(
+        Corps == "Corps" ~ "Corps (on campus)",
+        reslife == "On campus" ~ "On campus, not Corps",
+        .default = "Off campus"
+      ),
+      levels = c("On campus, not Corps", "Corps (on campus)", "Off campus")
+    )
+  )
+
+model_cols <- c(
+  `Academics only` = "#8a8a8a",
+  `No demographics` = "#7a4fc9",
+  `Full logistic` = "#2a78d6",
+  XGBoost = "#1baf7a"
+)
+theme_set(
+  theme_minimal(base_size = 11) + theme(panel.grid.minor = element_blank())
+)
+```
+
+## Predictors and train/test split
+
+Only predictors known by early January are used:
+
+- **Entry characteristics:** college, sex, ethnicity, first-gen, ACT/SAT, HS percentile, college credit.
+- **Fall academics:** end-of-fall cumulative GPR and fall passed hours.
+- **Fall involvement:** FSL (fall roster), housing (Corps / on campus, not Corps / off campus) and
+  fall rec swipes.
+- **Fish Camp:** the summer before fall, so known well before January. Now from the Fish Camp roster
+  for both cohorts (data file v2026-11-30).
+
+Excluded:
+
+- FLO: no 2025-26 data in any source.
+- Big Event, touchpoints, leadership, intramurals, MUSA and club crawl, because they are counted
+  over the full academic year.
+- `latest_gpr_semyear`, because it reveals spring enrollment.
+- DSA employment, because its timing is unclear.
+
+```{r}
+#| label: predictors
+demo_vars <- c(
+     "Students_Primary_College",
+     "Sex",
+     "Ethnic_Origin_Recode",
+     "First_Generation_Student",
+     "ACT_SAT_Equivalent",
+     "High_School_Percentile",
+     "substantial_college_credit"
+)
+acad_vars <- c("Cumulative_GPR_at_end_of_term", "TAMU_Passed_Hours")
+fall_vars <- c("fsl_flag", "housing", "rec_swipes_bin", "fc_participant")
+pred_vars <- c(demo_vars, acad_vars, fall_vars)
+
+train <- filter(df, Academic_Year == "2024-25")
+test <- filter(df, Academic_Year == "2025-26")
+
+tibble(
+     cohort = c("Train: 2024-25", "Test: 2025-26"),
+     students = c(nrow(train), nrow(test)),
+     did_not_persist = c(sum(train$left), sum(test$left)),
+     pct_did_not_persist = round(100 * c(mean(train$left), mean(test$left)), 1)
+) |>
+     kable(caption = "Cohorts")
+```
+
+## Fit the models (training cohort only)
+
+```{r}
+#| label: fit-logistic
+# GPR as a linear spline with a knot at 3.0 (from the explanatory analysis)
+gpr_term <- "bs(Cumulative_GPR_at_end_of_term, degree = 1, knots = 3, Boundary.knots = c(0, 4))"
+make_formula <- function(vars) {
+  reformulate(
+    sub("Cumulative_GPR_at_end_of_term", gpr_term, vars, fixed = TRUE),
+    response = "left"
+  )
+}
+
+m_acad <- glm(make_formula(acad_vars), data = train, family = binomial) # reference
+m_full <- glm(make_formula(pred_vars), data = train, family = binomial) # all predictors
+
+# Same model without sex, ethnicity and first-gen: tests whether they add anything
+no_demo_vars <- setdiff(
+  pred_vars,
+  c("Sex", "Ethnic_Origin_Recode", "First_Generation_Student")
+)
+m_nodemo <- glm(make_formula(no_demo_vars), data = train, family = binomial)
+```
+
+```{r}
+#| label: fit-xgb
+# XGBoost needs a numeric matrix: one 0/1 column per factor level
+encode <- function(X) {
+  model.matrix(
+    ~ . - 1,
+    data = X,
+    contrasts.arg = lapply(Filter(is.factor, X), contrasts, contrasts = FALSE)
+  )
+}
+X_train <- as.data.frame(train[pred_vars])
+X_test <- as.data.frame(test[pred_vars])
+d_train <- xgb.DMatrix(encode(X_train), label = train$left)
+
+# Same conservative settings as the explanatory analysis
+xgb_params <- list(
+  objective = "binary:logistic",
+  eval_metric = "logloss",
+  eta = 0.05,
+  max_depth = 3,
+  min_child_weight = 5,
+  subsample = 0.8,
+  colsample_bytree = 0.8,
+  lambda = 1,
+  nthread = n_threads
+)
+
+# 5-fold CV inside the training cohort picks the number of trees; the test cohort is untouched
+set.seed(2026)
+cv <- xgb.cv(
+  params = xgb_params,
+  data = d_train,
+  nrounds = 2000,
+  nfold = 5,
+  stratified = TRUE,
+  early_stopping_rounds = 50,
+  verbose = 0
+)
+nrounds <- cv$early_stop$best_iteration
+
+set.seed(2026)
+m_xgb <- xgb.train(
+  params = xgb_params,
+  data = d_train,
+  nrounds = nrounds,
+  verbose = 0
+)
+nrounds
+```
+
+## Performance on the test cohort (2025-26)
+
+- **ROC-AUC:** chance that a random non-persister gets a higher risk score than a random persister
+  (0.5 = guessing).
+- **PR-AUC:** average precision across non-persisters. A random model scores the base rate (the
+  share who did not persist), so compare against that, not against 1.
+- **Top-10% capture:** share of all non-persisters among the 10% of students with the highest risk.
+  This is what an outreach list of that size would reach.
+- **Brier score:** mean squared error of the predicted probabilities (lower is better).
+- **Calibration slope:** 1 means the risks are spread correctly; below 1 means too extreme.
+
+The second block repeats the metrics for test students who were still enrolled in spring. They are
+the harder and more useful group, because students who left after fall are already known by January.
+
+```{r}
+#| label: test-metrics
+risk <- tibble(
+  left = test$left,
+  `Academics only` = predict(m_acad, newdata = test, type = "response"),
+  `No demographics` = predict(m_nodemo, newdata = test, type = "response"),
+  `Full logistic` = predict(m_full, newdata = test, type = "response"),
+  XGBoost = predict(m_xgb, encode(X_test))
+)
+model_names <- names(model_cols)
+
+roc_auc <- function(y, p) {
+  r <- rank(p)
+  n1 <- sum(y)
+  n0 <- length(y) - n1
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+pr_auc <- function(y, p) {
+  # average precision
+  y <- y[order(p, decreasing = TRUE)]
+  mean((cumsum(y) / seq_along(y))[y == 1])
+}
+top10_capture <- function(y, p) sum(y[p >= quantile(p, 0.9)]) / sum(y)
+brier <- function(y, p) mean((p - y)^2)
+cal_slope <- function(y, p) {
+  unname(coef(glm(y ~ qlogis(p), family = binomial))[2])
+}
+
+metrics <- function(y, p) {
+  tibble(
+    roc_auc = roc_auc(y, p),
+    pr_auc = pr_auc(y, p),
+    top10_capture = top10_capture(y, p),
+    brier = brier(y, p),
+    cal_slope = cal_slope(y, p)
+  )
+}
+
+# Spring enrollment is used only to split the evaluation, never as a predictor
+spring <- startsWith(as.character(test$latest_gpr_semyear), "Spring")
+groups <- list(
+  `All test students` = rep(TRUE, nrow(risk)),
+  `Enrolled in spring` = spring
+)
+
+map_dfr(
+  groups,
+  \(keep) {
+    map_dfr(
+      set_names(model_names),
+      \(m) metrics(risk$left[keep], risk[[m]][keep]),
+      .id = "model"
+    )
+  },
+  .id = "test_group"
+) |>
+  mutate(across(where(is.numeric), \(x) round(x, 3))) |>
+  kable(caption = "Test-cohort performance")
+```
+
+**Is one model clearly better?** Paired bootstrap over test students: each rep resamples the same
+students for both models, so the CI is for the difference.
+
+```{r}
+#| label: compare-models
+set.seed(2026)
+boot_idx <- replicate(
+  1000,
+  sample(nrow(risk), replace = TRUE),
+  simplify = FALSE
+)
+
+boot_diff <- function(a, b, f) {
+  d <- map_dbl(boot_idx, \(i) {
+    f(risk$left[i], risk[[a]][i]) - f(risk$left[i], risk[[b]][i])
+  })
+  tibble(
+    difference = f(risk$left, risk[[a]]) - f(risk$left, risk[[b]]),
+    lo = quantile(d, 0.025),
+    hi = quantile(d, 0.975)
+  )
+}
+
+bind_rows(
+  `XGBoost - Full logistic: PR-AUC` = boot_diff(
+    "XGBoost",
+    "Full logistic",
+    pr_auc
+  ),
+  `XGBoost - Full logistic: top-10% capture` = boot_diff(
+    "XGBoost",
+    "Full logistic",
+    top10_capture
+  ),
+  `Full logistic - Academics only: PR-AUC` = boot_diff(
+    "Full logistic",
+    "Academics only",
+    pr_auc
+  ),
+  `Full logistic - Academics only: top-10% capture` = boot_diff(
+    "Full logistic",
+    "Academics only",
+    top10_capture
+  ),
+  `No demographics - Full logistic: PR-AUC` = boot_diff(
+    "No demographics",
+    "Full logistic",
+    pr_auc
+  ),
+  `No demographics - Full logistic: top-10% capture` = boot_diff(
+    "No demographics",
+    "Full logistic",
+    top10_capture
+  ),
+  .id = "comparison"
+) |>
+  mutate(across(where(is.numeric), \(x) round(x, 3))) |>
+  kable(
+    caption = "Difference between models on the test cohort [95% bootstrap CI]"
+  )
+```
+
+**Does Fish Camp add anything?** The same model without Fish Camp, compared on the same test students.
+
+```{r}
+#| label: fish-camp
+m_nofc <- update(m_nodemo, . ~ . - fc_participant)
+risk$`Without Fish Camp` <- predict(m_nofc, newdata = test, type = "response")
+
+bind_rows(
+  `ROC-AUC` = boot_diff("No demographics", "Without Fish Camp", roc_auc),
+  `PR-AUC` = boot_diff("No demographics", "Without Fish Camp", pr_auc),
+  `Top-10% capture` = boot_diff("No demographics", "Without Fish Camp", top10_capture),
+  .id = "with minus without Fish Camp"
+) |>
+  mutate(across(where(is.numeric), \(x) round(x, 3))) |>
+  kable(caption = "Effect of adding Fish Camp, test cohort [95% bootstrap CI]")
+
+risk$`Without Fish Camp` <- NULL # keep only the four main models for the plots below
+```
+
+## Calibration
+
+If a model says 20% risk, about 20% of those students should leave. Points on the dashed line mean
+the risks can be read as real probabilities. Risk deciles with fewer than 10 non-persisters are not
+shown.
+
+```{r}
+#| label: calibration
+#| fig-height: 4
+risk |>
+  pivot_longer(-left, names_to = "model", values_to = "p") |>
+  mutate(decile = ntile(p, 10), .by = model) |>
+  summarise(
+    predicted = mean(p),
+    observed = mean(left),
+    events = sum(left),
+    .by = c(model, decile)
+  ) |>
+  filter(events >= 10) |> # small-cell rule
+  ggplot(aes(predicted, observed, colour = model)) +
+  geom_abline(linetype = "dashed", colour = "grey50") +
+  geom_line() +
+  geom_point(size = 2) +
+  scale_x_continuous(labels = scales::percent) +
+  scale_y_continuous(labels = scales::percent) +
+  scale_colour_manual(values = model_cols) +
+  labs(
+    x = "Average predicted risk (decile)",
+    y = "Observed non-persistence",
+    colour = NULL
+  ) +
+  theme(legend.position = "top")
+```
+
+## Fairness check
+
+For the full logistic model and the model without demographics, flag the top 10% of risk in the
+test cohort. For each group:
+
+- **Observed vs. predicted:** whether the model under- or over-estimates risk for that group.
+- **Flag rate:** share of the group that would be flagged.
+- **Capture:** share of the group's non-persisters who would be flagged. Large gaps mean the model
+  misses at-risk students in some groups more than others.
+
+Groups with fewer than 10 non-persisters, flagged students or flagged non-persisters are hidden.
+
+```{r}
+#| label: fairness
+fairness_table <- function(m) {
+  p <- risk[[m]]
+  flag <- p >= quantile(p, 0.9)
+  map_dfr(c("First_Generation_Student", "Ethnic_Origin_Recode", "Sex"), \(g) {
+    tibble(
+      group = as.character(test[[g]]),
+      left = test$left,
+      p = p,
+      flag = flag
+    ) |>
+      summarise(
+        students = n(),
+        events = sum(left),
+        flagged = sum(flag),
+        flagged_events = sum(flag & left == 1),
+        observed = mean(left),
+        predicted = mean(p),
+        flag_rate = mean(flag),
+        capture = flagged_events / events,
+        .by = group
+      ) |>
+      mutate(model = m, variable = g)
+  })
+}
+
+map_dfr(c("Full logistic", "No demographics"), fairness_table) |>
+  filter(events >= 10, flagged >= 10, flagged_events >= 10) |> # small-cell rule
+  select(
+    model,
+    variable,
+    group,
+    students,
+    observed,
+    predicted,
+    flag_rate,
+    capture
+  ) |>
+  mutate(across(c(observed, predicted, flag_rate, capture), \(x) {
+    round(100 * x, 1)
+  })) |>
+  kable(caption = "Fairness check, test cohort (%)")
+```
+
+## Final model: logistic without demographics
+
+**Stability check.** Swap the cohorts: train on 2025-26 and test on 2024-25. Similar scores in both
+directions mean the model does not depend on one particular year.
+
+```{r}
+#| label: reverse-check
+m_rev <- update(m_nodemo, data = test)
+bind_rows(
+  `Train 2024-25 -> test 2025-26` = metrics(test$left, risk$`No demographics`),
+  `Train 2025-26 -> test 2024-25` = metrics(
+    train$left,
+    predict(m_rev, newdata = train, type = "response")
+  ),
+  .id = "direction"
+) |>
+  mutate(across(where(is.numeric), \(x) round(x, 3))) |>
+  kable(caption = "Logistic without demographics, both directions")
+```
+
+**From risk to a yes/no flag.** The model gives each student a risk, the predicted probability of
+not persisting. Turning that into "at risk / not at risk" needs a cut-off. Because few students
+leave, almost no one reaches 50% risk, so the cut-off is set by outreach capacity instead, e.g.,
+flag the 10% highest-risk students. The table shows what each list size would have caught in
+2025-26. These are honest results: the model was trained on 2024-25 only and never saw these
+students.
+
+```{r}
+#| label: cutoffs
+test_risk <- risk$`No demographics`
+left <- test$left == 1
+
+map_dfr(c(0.05, 0.10, 0.20, 0.30), \(q) {
+  cutoff <- quantile(test_risk, 1 - q)
+  flag <- test_risk >= cutoff
+  tibble(
+    flag_group = paste0("Top ", 100 * q, "%"),
+    risk_cutoff_pct = round(100 * cutoff, 1),
+    flagged = sum(flag),
+    leavers_flagged = sum(flag & left),
+    leavers_missed = sum(!flag & left),
+    pct_of_leavers_flagged = round(100 * mean(flag[left]), 1),
+    pct_of_flagged_who_left = round(100 * mean(left[flag]), 1)
+  )
+}) |>
+  kable(
+    caption = "What each outreach list size would have caught (2025-26 test cohort)"
+  )
+```
+
+**Risk tiers.** High = top 10% of risk, Medium = next 20%, Low = remaining 70%.
+
+```{r}
+#| label: risk-tiers
+tier <- cut(
+  test_risk,
+  c(-Inf, quantile(test_risk, c(0.7, 0.9)), Inf),
+  labels = c("Low", "Medium", "High")
+)
+
+tibble(tier, left = test$left, test_risk) |>
+  summarise(
+    students = n(),
+    did_not_persist = sum(left),
+    predicted_pct = round(100 * mean(test_risk), 1),
+    observed_pct = round(100 * mean(left), 1),
+    .by = tier
+  ) |>
+  arrange(desc(tier)) |>
+  kable(caption = "Risk tiers, 2025-26 test cohort")
+```
+
+**Inside the top 10%.** The High tier is the outreach list. Splitting it by rank shows that risk
+rises steeply toward the very top of the list.
+
+```{r}
+#| label: top10-breakdown
+rank_pct <- rank(-test_risk, ties.method = "first") / length(test_risk)
+
+tibble(
+  band = cut(rank_pct, c(0, 0.01, 0.02, 0.05, 0.10), labels = c("Top 1%", "1-2%", "2-5%", "5-10%")),
+  left = test$left,
+  test_risk
+) |>
+  filter(!is.na(band)) |>
+  summarise(
+    students = n(),
+    did_not_persist = sum(left),
+    min_risk_pct = round(100 * min(test_risk), 1),
+    predicted_pct = round(100 * mean(test_risk), 1),
+    observed_pct = round(100 * mean(left), 1),
+    .by = band
+  ) |>
+  filter(did_not_persist >= 10, students - did_not_persist >= 10) |> # small-cell rule
+  arrange(band) |>
+  kable(caption = "Inside the top 10% (High tier), 2025-26 test cohort")
+```
+
+**Training vs. test.** The same model scored on the students it learned from (2024-25) and on new
+students (2025-26). A small gap means the model is not overfitting. The curve shows how many leavers
+are found as more students are contacted, highest risk first. Each point is a group of 5% of
+students, not an individual student. Dashed line: a random list. Dotted line: a perfect model.
+
+```{r}
+#| label: train-vs-test
+#| fig-height: 4.5
+p_train <- predict(m_nodemo, newdata = train, type = "response")
+
+bind_rows(
+  `Train 2024-25 (seen)` = metrics(train$left, p_train),
+  `Test 2025-26 (unseen)` = metrics(test$left, test_risk),
+  .id = "cohort"
+) |>
+  mutate(across(where(is.numeric), \(x) round(x, 3))) |>
+  kable(caption = "Logistic without demographics: training vs. test cohort")
+
+gains <- bind_rows(
+  `Train 2024-25` = tibble(left = train$left, p = p_train),
+  `Test 2025-26` = tibble(left = test$left, p = test_risk),
+  .id = "cohort"
+) |>
+  arrange(desc(p)) |>
+  mutate(contacted = row_number() / n(), found = cumsum(left) / sum(left), .by = cohort) |>
+  filter(row_number() %in% round(n() * seq(0.05, 1, 0.05)), .by = cohort) |> # 5% groups
+  select(cohort, contacted, found)
+gains <- bind_rows(tibble(cohort = unique(gains$cohort), contacted = 0, found = 0), gains)
+perfect <- tibble(contacted = c(0, mean(test$left), 1), found = c(0, 1, 1))
+
+ggplot(gains, aes(contacted, found, colour = cohort)) +
+  geom_abline(linetype = "dashed", colour = "grey60") +
+  geom_line(data = perfect, colour = "grey60", linetype = "dotted") +
+  geom_line() +
+  geom_point(size = 2) +
+  scale_x_continuous(labels = scales::percent, breaks = seq(0, 1, 0.1)) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1)) +
+  scale_colour_manual(
+    values = c(`Train 2024-25` = "#8a8a8a", `Test 2025-26` = "#7a4fc9"),
+    breaks = c("Train 2024-25", "Test 2025-26")
+  ) +
+  labs(x = "Students contacted (highest risk first)", y = "Share of all leavers found", colour = NULL) +
+  theme(legend.position = "top")
+```
+
+**Student-level scores.** Each 2025-26 student's risk, rank, tier, flag and actual outcome are
+written to a CSV in the secure project folder so you can see who was flagged and who actually left.
+The file contains UINs: keep it in this folder and do not email or share it. Nothing student-level
+appears in this report.
+
+```{r}
+#| label: write-scores
+test |>
+  transmute(
+    UIN,
+    Academic_Year,
+    risk_not_persist = round(test_risk, 4),
+    risk_rank = rank(-test_risk, ties.method = "first"),
+    risk_tier = tier,
+    flagged_top10 = tier == "High",
+    actual_outcome = persistence_fct
+  ) |>
+  arrange(risk_rank) |>
+  write_csv(here(
+    "Prelim/Prelim analysis Decision tree/risk_scores_test_2025-26.csv"
+  ))
+```
+
+## Model for scoring new cohorts
+
+The test above is done, so the final model is refit on both cohorts: more data gives more stable
+estimates. Odds ratios above 1 mean higher risk of **not** persisting. The two GPR terms are the
+spline pieces (below and above 3.0), so read GPR from the partial dependence plot in
+`ml_explanatory.qmd`, not from these numbers.
+
+```{r}
+#| label: final-model
+m_final <- update(m_nodemo, data = df)
+
+broom::tidy(m_final, conf.int = TRUE, exponentiate = TRUE) |>
+  filter(term != "(Intercept)") |>
+  transmute(term, odds_ratio = estimate, conf.low, conf.high, p.value) |>
+  mutate(across(where(is.numeric), \(x) round(x, 3))) |>
+  kable(caption = "Final model (both cohorts): odds ratios for NOT persisting")
+```
+
+**Variable importance.** How much each variable contributes to the final model: how much worse the
+model fits when that variable is removed and all the others stay (likelihood-ratio χ²), shown as a
+share of the total across all variables. Importance shows how much a variable helps the model tell
+apart students who leave from students who stay. It does not show cause: students choose their
+involvement.
+
+```{r}
+#| label: importance
+#| fig-height: 3.5
+var_labels <- c(
+  Cumulative_GPR_at_end_of_term = "Fall GPR",
+  fc_participant = "Fish Camp",
+  Students_Primary_College = "College",
+  housing = "Housing (Corps / on campus / off campus)",
+  fsl_flag = "Greek life (FSL)",
+  rec_swipes_bin = "Fall rec use",
+  TAMU_Passed_Hours = "Fall passed hours",
+  substantial_college_credit = "College credit",
+  ACT_SAT_Equivalent = "ACT/SAT",
+  High_School_Percentile = "High school percentile"
+)
+
+lrt <- drop1(m_final, test = "LRT")[-1, ] # drop each variable in turn, compare fit
+importance <- tibble(
+  variable = if_else(startsWith(rownames(lrt), "bs("), "Cumulative_GPR_at_end_of_term", rownames(lrt)),
+  importance_pct = 100 * lrt$LRT / sum(lrt$LRT),
+  p_value = lrt$`Pr(>Chi)`
+) |>
+  mutate(variable = var_labels[variable]) |>
+  arrange(desc(importance_pct))
+
+importance |>
+  mutate(importance_pct = round(importance_pct, 1), p_value = round(p_value, 3)) |>
+  kable(caption = "Variable importance, final model (% of total)")
+
+ggplot(importance, aes(importance_pct, reorder(variable, importance_pct))) +
+  geom_col(fill = model_cols[["No demographics"]]) +
+  geom_text(aes(label = paste0(round(importance_pct, 1), "%")), hjust = -0.15, size = 3.3) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(x = "Share of the model's explanatory power (%)", y = NULL)
+```
+
+The saved model contains no student-level data, only what is needed to score new students.
+
+```{r}
+#| label: save-model
+m_save <- m_final
+m_save[c(
+  "data",
+  "model",
+  "y",
+  "residuals",
+  "fitted.values",
+  "effects",
+  "linear.predictors",
+  "weights",
+  "prior.weights",
+  "na.action"
+)] <- NULL
+m_save$qr$qr <- NULL # model matrix rows = student data
+stopifnot(isTRUE(all.equal(
+  predict(m_save, newdata = df, type = "response"),
+  predict(m_final, newdata = df, type = "response")
+)))
+
+model_file <- here(
+  "Prelim/Prelim analysis Decision tree/persistence_risk_model.rds"
+)
+saveRDS(m_save, model_file)
+
+# Scoring a new cohort (after its fall grades post): build a data frame with the same columns
+# and factor levels as df_persistence, add `housing` as in the setup chunk, then:
+#   scores <- score_cohort(readRDS(model_file), new_df)
+#   write_csv(scores, here("Prelim/Prelim analysis Decision tree/risk_scores_<cohort>.csv"))
+score_cohort <- function(model, new_df, top = 0.10) {
+  p <- predict(model, newdata = new_df, type = "response")
+  tibble(
+    UIN = new_df$UIN,
+    risk_not_persist = round(p, 4),
+    risk_rank = rank(-p, ties.method = "first"),
+    flagged = p >= quantile(p, 1 - top)
+  ) |>
+    arrange(risk_rank)
+}
+```
+
+## Results so far
+
+*Results are omitted from the public version of this repository; the data are confidential.*
+*When rendered on the original data, this section summarizes:*
+
+- Test-cohort performance of the working model (ROC-AUC, PR-AUC vs. the base rate, top-10% capture)
+  and what each outreach list size would catch.
+- Calibration by risk tier, stability in the reverse direction, and the training vs. test gap.
+- Whether XGBoost, demographics and Fish Camp improve on the working model (paired bootstrap CIs).
+- Variable importance and the final model's odds ratios (adjusted associations, not causal effects).
+- The fairness audit by first-generation status, ethnicity and sex.
+
+## Data issues to fix
+
+- **Fish Camp:** taken from the Fish Camp roster for both cohorts (an earlier touchpoint-based flag
+  was missing one cohort).
+- **FLO** and **club crawl** are each recorded for one cohort only, so they are not used.
+- **Leadership role:** the "leader" pattern also matches "Freshman Leadership Organization", so
+  FLO members are wrongly flagged as leadership in one cohort.
+
+## Next steps
+
+- Score the next cohort once fall grades post (early January), using `score_cohort()`.
+- Agree on the flag threshold (outreach capacity), who receives the flags, and how they are used:
+  for support, not gatekeeping.
+- Recheck the model each year on the newest cohort, in the same way as the test above.
+- In the cleanup script, exclude "freshman leadership organization" from the leadership pattern.
+- If the touchpoint source has dates, rebuild fall-only touchpoint and program counts.
+

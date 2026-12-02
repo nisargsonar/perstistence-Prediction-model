@@ -1,0 +1,23 @@
+column,allowed_values,meaning
+student_label,any text,A name for the profile (made-up profiles only: no real names or UINs)
+college,COLLEGE OF ENGINEERING,Primary college. Full name or a unique part of it (e.g. Engineering or Mays)
+college,BUSH SCHOOL OF GOVERNMENT & PUBLIC SERVICE,
+college,COLLEGE OF AGRICULTURE AND LIFE SCIENCES,
+college,COLLEGE OF ARCHITECTURE,
+college,COLLEGE OF ARTS AND SCIENCES,
+college,COLLEGE OF EDUCATION & HUMAN DEVELOPMENT,
+college,COLLEGE OF MARINE SCIENCES AND MARITIME STUDIES,
+college,"COLLEGE OF PERFORMANCE, VISUALIZATION AND FINE ARTS",
+college,COLLEGE OF VETERINARY MEDICINE & BIOMEDICAL SCIENCES,
+college,GENERAL STUDIES,
+college,MAYS BUSINESS SCHOOL,
+college,SCHOOL OF PUBLIC HEALTH,
+act_sat,400 to 1600,ACT/SAT equivalent on the SAT scale
+hs_percentile,0 to 100,High school class percentile
+college_credit,Yes / No,Entered with substantial college credit (classified above freshman)
+fall_gpa,0 to 4,Cumulative GPR at the end of the first fall
+fall_passed_hours,0 to 30,Credit hours passed in the first fall (full-time is 12 or more)
+greek_life,Yes / No,On the fall Fraternity and Sorority Life roster
+housing,Corps / On campus / Off campus,"Fall housing: Corps = Corps of Cadets (all live on campus); On campus = on campus, not Corps; Off campus"
+rec_use,None / Light / Medium / Heavy,"Fall Rec swipes: None = 0; Light = under 10; Medium = 10 to 18; Heavy = 19 or more"
+fish_camp,Yes / No,Attended Fish Camp (the summer before the first fall)

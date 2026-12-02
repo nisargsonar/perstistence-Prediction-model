@@ -1,0 +1,7 @@
+student_label,college,act_sat,hs_percentile,college_credit,fall_gpa,fall_passed_hours,greek_life,housing,rec_use,fish_camp
+Example A - strong fall,Engineering,1350,92,No,3.6,15,No,On campus,Medium,Yes
+Example B - struggling fall,Arts and Sciences,1200,80,No,1.9,9,No,On campus,None,No
+Example C - average,Mays,1280,90,Yes,3.1,14,Yes,Off campus,Light,Yes
+Example D - Corps cadet,Engineering,1250,85,No,2.6,12,No,Corps,Heavy,No
+Example E - very low GPA,General Studies,1150,70,No,1.2,6,No,Off campus,None,No
+Example F - high GPA off campus,Mays,1260,86,No,3.88,12,No,Off campus,Heavy,No

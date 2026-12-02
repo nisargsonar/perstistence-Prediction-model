@@ -1,0 +1,15 @@
+# Never commit data, model objects or outputs (confidential student data)
+*.rds
+*.RData
+*.rda
+*.csv
+!score_input.csv
+!score_allowed_values.csv
+*.xlsx
+*.docx
+*.pdf
+*.html
+*_files/
+.Rproj.user/
+.Rhistory
+.quarto/
